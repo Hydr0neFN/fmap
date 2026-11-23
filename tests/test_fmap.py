@@ -1,0 +1,611 @@
+"""Comprehensive unit tests for fmap v1 features.
+
+Run from repo root: python3 -m unittest discover -s tests
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import sys
+import time
+import unittest
+
+REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if REPO_ROOT not in sys.path:
+    sys.path.insert(0, REPO_ROOT)
+
+import fmap
+from tests.test_fmap_v0 import FmapTestBase
+
+
+class TestDepth(FmapTestBase):
+    def test_depth_1_and_2_with_hidden_counts(self):
+        text = "# A\n## B\n### C\n## D\n# E\n"
+        p = self.write("d.md", text)
+
+        rc, out1, err = self.call(p, "--depth", "1", "--no-snapshot")
+        self.assertEqual(rc, 0, err)
+        body1 = out1.splitlines()[1:]
+        self.assertEqual(body1, [
+            "L1-4 (4L)  A [+3]",
+            "L5-5 (1L)  E",
+        ])
+
+        rc, out2, err = self.call(p, "--depth", "2", "--no-snapshot")
+        self.assertEqual(rc, 0, err)
+        body2 = out2.splitlines()[1:]
+        self.assertEqual(body2, [
+            "L1-4 (4L)  A",
+            "L2-3 (2L)    B [+1]",
+            "L4-4 (1L)    D",
+            "L5-5 (1L)  E",
+        ])
+
+
+class TestNestedMarkdownPath(FmapTestBase):
+    def test_nested_section_path_and_child_inclusion(self):
+        text = "# Guide\nintro\n## Install\nsteps\n### Windows\nwin steps\n## Usage\nrun\n"
+        p = self.write("doc.md", text)
+
+        rc, out, err = self.call(p, "--section", "Guide/Install/Windows", "--no-snapshot")
+        self.assertEqual(rc, 0, err)
+        lines = out.splitlines()
+        self.assertEqual(lines[1], "Read offset=5 limit=2")
+        self.assertEqual(lines[2:], ["### Windows", "win steps"])
+
+        # Parent section includes its child sections
+        rc, out_p, err = self.call(p, "--section", "Guide/Install", "--no-snapshot")
+        self.assertEqual(rc, 0, err)
+        plines = out_p.splitlines()
+        self.assertEqual(plines[1], "Read offset=3 limit=4")
+        self.assertIn("### Windows", plines)
+        self.assertIn("win steps", plines)
+
+
+class TestPythonClassMethodPath(FmapTestBase):
+    def test_nested_class_and_method_paths(self):
+        text = (
+            "def top():\n"
+            "    return 1\n\n"
+            "class Outer:\n"
+            "    def run(self):\n"
+            "        pass\n\n"
+            "    class Inner:\n"
+            "        def work(self):\n"
+            "            return 2\n"
+        )
+        p = self.write("mod.py", text)
+        rc, out, err = self.call(p, "--json", "--no-snapshot")
+        self.assertEqual(rc, 0, err)
+        entries = json.loads(out)["entries"]
+        self.assertEqual(
+            [(e["depth"], e["path"]) for e in entries],
+            [(1, "top"), (1, "Outer"), (2, "Outer/run"), (2, "Outer/Inner"), (3, "Outer/Inner/work")],
+        )
+
+        rc, sec, err = self.call(p, "--section", "Outer/Inner/work", "--no-snapshot")
+        self.assertEqual(rc, 0, err)
+        slines = sec.splitlines()
+        self.assertEqual(slines[1], "Read offset=9 limit=2")
+        self.assertEqual(slines[2], "        def work(self):")
+
+
+class TestSectionAmbiguityAndPrefix(FmapTestBase):
+    def test_ambiguity_exit_3_with_candidates(self):
+        text = "# A\n## Setup\na1\n# B\n## Setup\nb1\n"
+        p = self.write("dup.md", text)
+        rc, out, err = self.call(p, "--section", "Setup", "--no-snapshot")
+        self.assertEqual(rc, 3)
+        self.assertEqual(err, "")
+        self.assertIn("ambiguous: Setup", out)
+        self.assertIn("A/Setup", out)
+        self.assertIn("B/Setup", out)
+
+        # Qualified path resolves unambiguously
+        rc2, out2, _ = self.call(p, "--section", "B/Setup", "--no-snapshot")
+        self.assertEqual(rc2, 0)
+        self.assertIn("b1", out2)
+
+    def test_not_found_exit_3_caps_candidates_at_10(self):
+        text = "".join(f"# Sec{i}\nline {i}\n" for i in range(15))
+        p = self.write("many.md", text)
+        rc, out, _ = self.call(p, "--section", "NonExistent", "--no-snapshot")
+        self.assertEqual(rc, 3)
+        lines = out.splitlines()
+        self.assertEqual(lines[0], "not found: NonExistent")
+        self.assertEqual(len(lines) - 1, 10)
+
+    def test_prefix_match_unique_and_parent_not_ambiguous_with_child(self):
+        text = "# Introduction\nhello\n## Details\ninfo\n# Outro\nbye\n"
+        p = self.write("pref.md", text)
+
+        # Unique prefix on parent name does not collide with child Introduction/Details
+        rc, out, err = self.call(p, "--section", "Intro", "--no-snapshot")
+        self.assertEqual(rc, 0, err)
+        self.assertIn("Read offset=1 limit=4", out)
+
+        # Unique prefix on qualified path
+        rc2, out2, err2 = self.call(p, "--section", "Introduction/Det", "--no-snapshot")
+        self.assertEqual(rc2, 0, err2)
+        self.assertIn("Read offset=3 limit=2", out2)
+
+
+class TestSectionMultiAndSharedBudget(FmapTestBase):
+    def test_multi_section_shared_budget_and_continuation(self):
+        s1 = "# Alpha\n" + "".join(f"alpha line {i}\n" for i in range(1, 25))
+        s2 = "# Beta\n" + "".join(f"beta line {i}\n" for i in range(1, 25))
+        p = self.write("multi.md", s1 + s2)
+
+        rc, out, err = self.call(p, "--section", "Alpha", "--section", "Beta", "--max-chars", "220", "--no-snapshot")
+        self.assertEqual(rc, 0, err)
+        lines = out.splitlines()
+        body = "\n".join(lines[1:])
+        self.assertLessEqual(len(body), 220)
+        self.assertIn("=== Alpha ===", body)
+        self.assertIn("Read offset=1 limit=25", body)
+        self.assertTrue(lines[-1].startswith("... omitted: "))
+        self.assertIn("continue: fmap ", lines[-1])
+
+
+class TestHashShorthand(FmapTestBase):
+    def test_path_hash_section_and_filename_with_hash(self):
+        p1 = self.write("notes.md", "# Intro\nhi\n# End\nbye\n")
+        rc, out, err = self.call(f"{p1}#End", "--no-snapshot")
+        self.assertEqual(rc, 0, err)
+        self.assertIn("Read offset=3 limit=2", out)
+        self.assertIn("bye", out)
+
+        # File whose own name contains '#'
+        p2 = self.write("c#guide.md", "# Intro\ncsharp\n# Tips\nuse it\n")
+        rc_whole, out_whole, err_whole = self.call(p2, "--no-snapshot")
+        self.assertEqual(rc_whole, 0, err_whole)
+        self.assertIn("L1-2 (2L)  Intro", out_whole)
+
+        rc_sec, out_sec, err_sec = self.call(f"{p2}#Tips", "--no-snapshot")
+        self.assertEqual(rc_sec, 0, err_sec)
+        self.assertIn("Read offset=3 limit=2", out_sec)
+        self.assertIn("use it", out_sec)
+
+
+class TestLocate(FmapTestBase):
+    def test_locate_single_repeatable_and_ambiguous(self):
+        p = self.write("loc.md", "# One\nx\n# Two\ny\nz\n")
+        rc, out, err = self.call(p, "--locate", "One", "--locate", "Two", "--no-snapshot")
+        self.assertEqual(rc, 0, err)
+        lines = out.splitlines()
+        hash12 = lines[0].rsplit("hash ", 1)[1]
+        disp = fmap.display_path(p)
+        self.assertEqual(lines[1], f"{hash12} {disp} One Read offset=1 limit=2")
+        self.assertEqual(lines[2], f"{hash12} {disp} Two Read offset=3 limit=3")
+        self.assertNotIn("\nx\n", out)
+
+        p_dup = self.write("loc_dup.md", "# A\n## Dup\nx\n# B\n## Dup\ny\n")
+        rc_amb, out_amb, _ = self.call(p_dup, "--locate", "Dup", "--no-snapshot")
+        self.assertEqual(rc_amb, 3)
+        self.assertIn("ambiguous: Dup", out_amb)
+        self.assertIn("A/Dup", out_amb)
+        self.assertIn("B/Dup", out_amb)
+
+
+class TestLinesAndAround(FmapTestBase):
+    def test_lines_range_and_clamping(self):
+        p = self.write("nums.txt", "".join(f"L{i}\n" for i in range(1, 21)))
+        rc, out, err = self.call(p, "--lines", "5-8", "--no-snapshot")
+        self.assertEqual(rc, 0, err)
+        lines = out.splitlines()
+        self.assertEqual(lines[1], "Read offset=5 limit=4")
+        self.assertEqual(lines[2:], ["L5", "L6", "L7", "L8"])
+
+        # End clamped to EOF
+        rc2, out2, _ = self.call(p, "--lines", "19-50", "--no-snapshot")
+        self.assertEqual(rc2, 0)
+        self.assertEqual(out2.splitlines()[1], "Read offset=19 limit=2")
+
+        # Invalid range -> exit 2
+        rc3, _, err3 = self.call(p, "--lines", "10-5", "--no-snapshot")
+        self.assertEqual(rc3, 2)
+        self.assertTrue(err3)
+
+    def test_around_default_and_custom_context_clamped(self):
+        p = self.write("ctx.txt", "".join(f"line {i}\n" for i in range(1, 31)))
+        rc, out, err = self.call(p, "--around", "3", "--no-snapshot")
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(out.splitlines()[1], "Read offset=1 limit=13")
+
+        rc2, out2, err2 = self.call(p, "--around", "29", "-C", "3", "--no-snapshot")
+        self.assertEqual(rc2, 0, err2)
+        self.assertEqual(out2.splitlines()[1], "Read offset=26 limit=5")
+
+
+class TestGrep(FmapTestBase):
+    def test_grep_whole_file_scoped_max_and_errors(self):
+        text = (
+            "# Alpha\n"
+            "find ME here\n"
+            "## Sub\n"
+            "another me match\n"
+            "# Beta\n"
+            "me in beta\n"
+        )
+        p = self.write("g.md", text)
+
+        # Whole file with innermost enclosing path
+        rc, out, err = self.call(p, "--grep", "me", "--no-snapshot")
+        self.assertEqual(rc, 0, err)
+        body = out.splitlines()[1:]
+        self.assertEqual(body, [
+            "2: find ME here   [Alpha]",
+            "4: another me match   [Alpha/Sub]",
+            "6: me in beta   [Beta]",
+        ])
+
+        # Section-scoped grep
+        rc2, out2, err2 = self.call(p, "--grep", "me", "--section", "Beta", "--no-snapshot")
+        self.assertEqual(rc2, 0, err2)
+        self.assertEqual(out2.splitlines()[1:], ["6: me in beta   [Beta]"])
+
+        # --max cap
+        rc3, out3, err3 = self.call(p, "--grep", "me", "--max", "2", "--no-snapshot")
+        self.assertEqual(rc3, 0, err3)
+        self.assertEqual(out3.splitlines()[-1], "... 1 more")
+
+        # Invalid regex -> exit 2
+        rc4, _, err4 = self.call(p, "--grep", "[unclosed", "--no-snapshot")
+        self.assertEqual(rc4, 2)
+        self.assertIn("invalid regex", err4)
+
+        # Non-combinable with --locate / --lines / --around -> exit 2
+        for bad_flag in (["--locate", "Alpha"], ["--lines", "1-2"], ["--around", "2"]):
+            rc_bad, _, err_bad = self.call(p, "--grep", "me", *bad_flag, "--no-snapshot")
+            self.assertEqual(rc_bad, 2)
+            self.assertTrue(err_bad)
+
+
+class TestSinceAndSnapshot(FmapTestBase):
+    def test_since_unchanged_changed_and_no_snapshot(self):
+        p = self.write("s.md", "# Keep\nsame\n# Edit\nv1\n# Drop\ngone\n")
+        rc1, out1, err1 = self.call(p)
+        self.assertEqual(rc1, 0, err1)
+        h1 = out1.splitlines()[0].rsplit("hash ", 1)[1]
+
+        # Unchanged
+        rc_same, out_same, _ = self.call(p, "--since", h1)
+        self.assertEqual(rc_same, 0)
+        self.assertIn(f"unchanged since {h1}", out_same)
+
+        # Modify file: Edit changed, Drop removed, Added new
+        self.write("s.md", "# Keep\nsame\n# Edit\nv2\n# Added\nfresh\n")
+        rc_diff, out_diff, err_diff = self.call(p, "--since", h1)
+        self.assertEqual(rc_diff, 0, err_diff)
+        self.assertIn("changed: 3 sections", out_diff)
+        self.assertIn("changed  Edit  Read offset=3 limit=2", out_diff)
+        self.assertIn("new  Added  Read offset=5 limit=2", out_diff)
+        self.assertIn("removed  Drop", out_diff)
+        self.assertIn("v2", out_diff)
+        self.assertIn("fresh", out_diff)
+
+        # Unknown hash -> no snapshot fallback
+        rc_miss, out_miss, _ = self.call(p, "--since", "000000000000")
+        self.assertEqual(rc_miss, 0)
+        self.assertIn("no snapshot for 000000000000; showing outline", out_miss)
+        self.assertIn("L1-2 (2L)  Keep", out_miss)
+
+    def test_no_snapshot_writes_nothing(self):
+        p = self.write("ns.md", "# Title\nhi\n")
+        rc, _, err = self.call(p, "--no-snapshot")
+        self.assertEqual(rc, 0, err)
+        self.assertFalse(os.path.exists(self.cache))
+
+
+class TestSnapshotLruPrune(FmapTestBase):
+    def test_prune_by_age_and_size_preserves_other_files(self):
+        os.makedirs(self.cache, exist_ok=True)
+        other_file = os.path.join(self.cache, "notes.txt")
+        with open(other_file, "w", encoding="utf-8") as f:
+            f.write("do not touch")
+
+        old_snap = os.path.join(self.cache, "aaaaaaaa-111111111111.json")
+        mid_snap = os.path.join(self.cache, "bbbbbbbb-222222222222.json")
+        with open(old_snap, "w", encoding="utf-8") as f:
+            f.write('{"path":"x","hash":"111111111111","sections":{}}' + " " * 200)
+        with open(mid_snap, "w", encoding="utf-8") as f:
+            f.write('{"path":"y","hash":"222222222222","sections":{}}' + " " * 200)
+
+        now = time.time()
+        os.utime(old_snap, (now - 1000, now - 1000))
+        os.utime(mid_snap, (now - 10, now - 10))
+
+        orig_age = fmap.SNAPSHOT_MAX_AGE_SECONDS
+        orig_bytes = fmap.SNAPSHOT_MAX_BYTES
+        try:
+            # First prune by age (old_snap > 100s old, mid_snap stays)
+            fmap.SNAPSHOT_MAX_AGE_SECONDS = 100
+            fmap.SNAPSHOT_MAX_BYTES = 10 * 1024 * 1024
+            p = self.write("live.md", "# Live\nok\n")
+            rc, _, err = self.call(p)
+            self.assertEqual(rc, 0, err)
+            self.assertFalse(os.path.exists(old_snap))
+            self.assertTrue(os.path.exists(mid_snap))
+            self.assertTrue(os.path.exists(other_file))
+
+            # Next prune by size (mid_snap evicted when cap is tiny)
+            fmap.SNAPSHOT_MAX_BYTES = 100
+            self.write("live.md", "# Live\nok v2\n")
+            rc2, _, err2 = self.call(p)
+            self.assertEqual(rc2, 0, err2)
+            self.assertFalse(os.path.exists(mid_snap))
+            self.assertTrue(os.path.exists(other_file))
+        finally:
+            fmap.SNAPSHOT_MAX_AGE_SECONDS = orig_age
+            fmap.SNAPSHOT_MAX_BYTES = orig_bytes
+
+
+class TestFind(FmapTestBase):
+    def test_find_skips_ignored_dirs_sorts_exact_first_and_no_snapshots(self):
+        self.write("src/app.py", "def parse_config():\n    pass\n\ndef parse():\n    pass\n")
+        self.write("docs/guide.md", "# Parse\ninfo\n")
+        self.write("node_modules/pkg/index.js", "function parse() {}\n")
+        self.write(".git/hooks/check.py", "def parse():\n    pass\n")
+        self.write("src/bin.py", b"def parse():\0\n", binary=True)
+
+        rc, out, err = self.call("--find", "parse", self.dir)
+        self.assertEqual(rc, 0, err)
+        lines = out.splitlines()
+        self.assertEqual(lines, [
+            "docs/guide.md:L1-2 Parse",
+            "src/app.py:L4-5 parse",
+            "src/app.py:L1-2 parse_config",
+        ])
+        self.assertFalse(os.path.exists(self.cache))
+
+    def test_find_caps_and_mutual_exclusion(self):
+        for i in range(6):
+            self.write(f"f{i}.py", f"def target_{i}():\n    pass\n")
+
+        orig_files = fmap.FIND_MAX_FILES
+        orig_results = fmap.FIND_MAX_RESULTS
+        orig_bytes = fmap.FIND_MAX_FILE_BYTES
+        orig_secs = fmap.FIND_MAX_SECONDS
+        try:
+            fmap.FIND_MAX_FILES = 2
+            rc, out, err = self.call("--find", "target", self.dir)
+            self.assertEqual(rc, 0, err)
+            self.assertIn("... stopped: file limit (2 files)", out)
+
+            fmap.FIND_MAX_FILES = 100
+            fmap.FIND_MAX_RESULTS = 3
+            rc2, out2, err2 = self.call("--find", "target", self.dir)
+            self.assertEqual(rc2, 0, err2)
+            self.assertIn("... stopped: result limit (3 results)", out2)
+
+            fmap.FIND_MAX_RESULTS = 100
+            fmap.FIND_MAX_FILE_BYTES = 5
+            rc_sz, out_sz, _ = self.call("--find", "target", self.dir)
+            self.assertEqual(rc_sz, 0)
+            self.assertEqual(out_sz, "")
+
+            fmap.FIND_MAX_FILE_BYTES = orig_bytes
+            fmap.FIND_MAX_SECONDS = 0.0
+            rc_tm, out_tm, _ = self.call("--find", "target", self.dir)
+            self.assertEqual(rc_tm, 0)
+            self.assertIn("... stopped: time limit", out_tm)
+        finally:
+            fmap.FIND_MAX_FILES = orig_files
+            fmap.FIND_MAX_RESULTS = orig_results
+            fmap.FIND_MAX_FILE_BYTES = orig_bytes
+            fmap.FIND_MAX_SECONDS = orig_secs
+
+        # Passing both --find and <path> exits 2
+        rc3, _, err3 = self.call("extra.py", "--find", "target", self.dir)
+        self.assertEqual(rc3, 2)
+        self.assertTrue(err3)
+
+
+class TestCsv(FmapTestBase):
+    def test_csv_and_tsv_outline_and_section_rejected(self):
+        long_cell = "x" * 250
+        text = f"id,name,notes\n1,alice,{long_cell}\n2,bob,ok\n3,carol,ok\n4,dave,ok\n"
+        p = self.write("data.csv", text)
+
+        rc, out, err = self.call(p, "--no-snapshot")
+        self.assertEqual(rc, 0, err)
+        lines = out.splitlines()
+        self.assertIn("| csv | hash ", lines[0])
+        self.assertEqual(lines[1], "header: id,name,notes")
+        self.assertEqual(lines[2], "rows: 4")
+        self.assertEqual(len(lines), 6)  # header + header row + rows: N + 3 sample rows
+        self.assertTrue(lines[3].endswith("..."))
+        self.assertLessEqual(len(lines[3].split(": ", 1)[1]), 200)
+
+        rc_sec, _, err_sec = self.call(p, "--section", "header", "--no-snapshot")
+        self.assertEqual(rc_sec, 2)
+        self.assertIn("not supported", err_sec)
+
+        p_tsv = self.write("data.tsv", "k\tv\na\t1\nb\t2\n")
+        rc_t, out_t, err_t = self.call(p_tsv, "--no-snapshot")
+        self.assertEqual(rc_t, 0, err_t)
+        self.assertIn("| csv | hash ", out_t.splitlines()[0])
+        self.assertIn("rows: 2", out_t)
+
+
+class TestEncodings(FmapTestBase):
+    def test_utf8_bom_utf16_le_be_and_cp1252(self):
+        # UTF-8 BOM on markdown and ps1
+        p_md = self.write("u8.md", b"\xef\xbb\xbf# Title\nbody\n", binary=True)
+        rc, out, err = self.call(p_md, "--json", "--no-snapshot")
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(json.loads(out)["entries"][0]["name"], "Title")
+
+        p_ps = self.write("u8.ps1", b"\xef\xbb\xbffunction Foo {\n}\n", binary=True)
+        rc_ps, out_ps, _ = self.call(p_ps, "--json", "--no-snapshot")
+        self.assertEqual(rc_ps, 0)
+        self.assertEqual(json.loads(out_ps)["entries"][0]["start"], 1)
+
+        # UTF-16 LE BOM (contains NUL bytes, must NOT be treated as binary)
+        p_u16le = self.write("u16le.md", "# Heading\ntext\n".encode("utf-16"), binary=True)
+        rc_le, out_le, err_le = self.call(p_u16le, "--json", "--no-snapshot")
+        self.assertEqual(rc_le, 0, err_le)
+        self.assertEqual(json.loads(out_le)["entries"][0]["name"], "Heading")
+
+        # UTF-16 BE BOM
+        p_u16be = self.write("u16be.md", b"\xfe\xff" + "# BigEndian\ntext\n".encode("utf-16-be"), binary=True)
+        rc_be, out_be, err_be = self.call(p_u16be, "--json", "--no-snapshot")
+        self.assertEqual(rc_be, 0, err_be)
+        self.assertEqual(json.loads(out_be)["entries"][0]["name"], "BigEndian")
+
+        # cp1252 non-UTF-8 bytes (0x93 / 0x94 smart quotes, 0xe9 e-acute)
+        p_cp = self.write("win.md", b"# Caf\xe9 \x93Hi\x94\ntext\n", binary=True)
+        rc_cp, out_cp, err_cp = self.call(p_cp, "--json", "--no-snapshot")
+        self.assertEqual(rc_cp, 0, err_cp)
+        self.assertEqual(json.loads(out_cp)["entries"][0]["name"], "Caf\u00e9 \u201cHi\u201d")
+
+
+class TestLineCounting(FmapTestBase):
+    def test_crlf_lf_lone_cr_no_final_newline_and_empty(self):
+        p_lf = self.write("lf.md", b"# A\nline2\n## B\n", binary=True)
+        p_crlf = self.write("crlf.md", b"# A\r\nline2\r\n## B\r\n", binary=True)
+        p_no_nl = self.write("nonl.md", b"# A\nline2\n## B", binary=True)
+        p_cr = self.write("cr.txt", b"a\rb\nc\n", binary=True)
+        p_empty = self.write("empty.md", b"", binary=True)
+
+        d_lf = json.loads(self.call(p_lf, "--json", "--no-snapshot")[1])
+        d_crlf = json.loads(self.call(p_crlf, "--json", "--no-snapshot")[1])
+        d_nonl = json.loads(self.call(p_no_nl, "--json", "--no-snapshot")[1])
+        d_cr = json.loads(self.call(p_cr, "--json", "--no-snapshot")[1])
+        d_empty = json.loads(self.call(p_empty, "--json", "--no-snapshot")[1])
+
+        self.assertEqual(d_lf["lines"], 3)
+        self.assertEqual(d_crlf["lines"], 3)
+        self.assertEqual(d_nonl["lines"], 3)
+        self.assertEqual(d_cr["lines"], 2)  # lone \r is NOT a line break
+        self.assertEqual(d_empty["lines"], 0)
+
+
+class TestMinifiedAndLongLines(FmapTestBase):
+    def test_minified_outline_fallback_and_long_line_cut(self):
+        long_js = "function a(){return 1;}" * 120  # 2760 chars
+        p = self.write("bundle.js", long_js + "\n")
+
+        rc, out, err = self.call(p, "--no-snapshot")
+        self.assertEqual(rc, 0, err)
+        self.assertIn("minified", out.lower())
+        self.assertIn("(lines 1-1)", out)
+
+        rc_l, out_l, err_l = self.call(p, "--lines", "1-1", "--no-snapshot")
+        self.assertEqual(rc_l, 0, err_l)
+        self.assertIn(f" ...[cut, {len(long_js)} chars]", out_l)
+
+
+class TestErrorsAndBinary(FmapTestBase):
+    def test_binary_missing_and_directory_exit_2(self):
+        p_bin = self.write("a.bin", b"abc\0def", binary=True)
+        rc, _, err = self.call(p_bin)
+        self.assertEqual(rc, 2)
+        self.assertIn("binary file, not outlined", err)
+
+        rc_miss, _, err_miss = self.call(os.path.join(self.dir, "missing.md"))
+        self.assertEqual(rc_miss, 2)
+        self.assertTrue(err_miss)
+
+        rc_dir, _, err_dir = self.call(self.dir)
+        self.assertEqual(rc_dir, 2)
+        self.assertTrue(err_dir)
+
+
+class TestJsonAndHelp(FmapTestBase):
+    def test_json_shape_and_hash(self):
+        raw = b"# T\nx\n"
+        p = self.write("j.md", raw, binary=True)
+        expected_hash = hashlib.sha256(raw).hexdigest()[:12]
+        rc, out, err = self.call(p, "--json", "--no-snapshot")
+        self.assertEqual(rc, 0, err)
+        d = json.loads(out)
+        self.assertEqual(d, {
+            "path": fmap.display_path(p),
+            "lines": 2,
+            "chars": 6,
+            "kind": "markdown",
+            "hash": expected_hash,
+            "entries": [{"start": 1, "end": 2, "depth": 1, "name": "T", "path": "T"}],
+        })
+
+    def test_help_contains_examples_and_api_table(self):
+        rc, out, err = self.call("--help")
+        self.assertEqual(rc, 0, err)
+        self.assertIn("Examples:", out)
+        self.assertIn("--find", out)
+        self.assertIn("get --outline", out)
+        self.assertIn("If-None-Match", out)
+        self.assertIn("Document `get` API equivalence:", out)
+
+
+class TestBudgetTruncation(FmapTestBase):
+    def test_outline_budget_truncation_marker(self):
+        text = "".join(f"# Heading {i}\nbody\n" for i in range(1, 80))
+        p = self.write("big.md", text)
+        rc, out, err = self.call(p, "--max-chars", "300", "--no-snapshot")
+        self.assertEqual(rc, 0, err)
+        lines = out.splitlines()
+        body = "\n".join(lines[1:])
+        self.assertLessEqual(len(body), 300)
+        self.assertTrue(lines[-1].startswith("... omitted: "))
+        self.assertIn("continue: fmap ", lines[-1])
+        self.assertIn("--lines ", lines[-1])
+
+
+class TestPathHelpers(FmapTestBase):
+    def test_display_path_windows_macos_and_tilde(self):
+        # Pure string inputs: Windows-style and macOS-style
+        win_raw = "C:\\Users\\x\\a.md"
+        self.assertEqual(fmap.display_path(win_raw), "C:\\Users\\x/a.md")
+        self.assertEqual(fmap.display_path(r"C:\projects\x\a.md"), "C:/projects/x/a.md")
+
+        mac_raw = "/Users/x/a.md"
+        self.assertEqual(fmap.display_path(mac_raw), "/Users/x/a.md")
+        self.assertEqual(fmap.display_path("/opt/docs/a.md"), "/opt/docs/a.md")
+
+        # Tilde expansion with HOME and USERPROFILE pointed at tmp dir
+        orig_home = os.environ.get("HOME")
+        orig_up = os.environ.get("USERPROFILE")
+        try:
+            os.environ["HOME"] = self.dir
+            os.environ["USERPROFILE"] = self.dir
+            expected = self.dir.replace("\\", "/") + "/a.md"
+            self.assertEqual(fmap.display_path("~/a.md"), expected)
+        finally:
+            if orig_home is None:
+                os.environ.pop("HOME", None)
+            else:
+                os.environ["HOME"] = orig_home
+            if orig_up is None:
+                os.environ.pop("USERPROFILE", None)
+            else:
+                os.environ["USERPROFILE"] = orig_up
+
+    def test_split_path_section_windows_and_macos_styles(self):
+        win_tok = "C:\\Users\\x\\a.md"
+        mac_tok = "/Users/x/a.md"
+        win_file = r"C:\projects\x\a.md"
+        win_hash_file = r"C:\projects\x\c#guide.md"
+        mac_file = "/opt/docs/a.md"
+        mac_hash_file = "/opt/docs/c#guide.md"
+        existing = {win_tok, mac_tok, win_file, win_hash_file, mac_file, mac_hash_file}
+
+        def fake_is_file(candidate: str) -> bool:
+            return candidate in existing
+
+        self.assertEqual(fmap.split_path_section(f"{win_tok}#Intro", fake_is_file), (win_tok, "Intro"))
+        self.assertEqual(fmap.split_path_section(f"{mac_tok}#Intro", fake_is_file), (mac_tok, "Intro"))
+
+        self.assertEqual(fmap.split_path_section(f"{win_file}#Intro", fake_is_file), (win_file, "Intro"))
+        self.assertEqual(fmap.split_path_section(win_hash_file, fake_is_file), (win_hash_file, None))
+        self.assertEqual(fmap.split_path_section(f"{win_hash_file}#Tips", fake_is_file), (win_hash_file, "Tips"))
+
+        self.assertEqual(fmap.split_path_section(f"{mac_file}#Intro", fake_is_file), (mac_file, "Intro"))
+        self.assertEqual(fmap.split_path_section(mac_hash_file, fake_is_file), (mac_hash_file, None))
+        self.assertEqual(fmap.split_path_section(f"{mac_hash_file}#Tips", fake_is_file), (mac_hash_file, "Tips"))
+
+
+if __name__ == "__main__":
+    unittest.main()
