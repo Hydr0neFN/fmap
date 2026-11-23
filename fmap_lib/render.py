@@ -90,7 +90,7 @@ def render_outline_body(
         if depth_limit is not None and e["depth"] > depth_limit:
             continue
         hidden = 0
-        if depth_limit is not None and e["depth"] == depth_limit:
+        if depth_limit is not None and e["depth"] == depth_limit and not e.get("_title_root"):
             for j in range(i + 1, len(entries)):
                 if entries[j]["depth"] <= depth_limit:
                     break

@@ -138,6 +138,20 @@ def finalize(entries: list[dict], total_lines: int) -> list[dict]:
                     e["end"] = o["start"] - 1
                     break
         e["end"] = max(e["end"], e["start"])
+
+    # Disambiguate duplicate qualified paths with ~1, ~2, ... in file order
+    counts: dict[str, int] = {}
+    for e in entries:
+        p = e["path"]
+        counts[p] = counts.get(p, 0) + 1
+    seen: dict[str, int] = {}
+    for e in entries:
+        p = e["path"]
+        if counts[p] > 1:
+            idx = seen.get(p, 0) + 1
+            seen[p] = idx
+            e["_base_path"] = p
+            e["path"] = f"{p}~{idx}"
     return entries
 
 
@@ -163,7 +177,7 @@ def outline_markdown(lines: list[str]) -> list[dict]:
                 break
 
     in_fence: str | None = None
-    stack: list[tuple[int, dict]] = []
+    headings: list[tuple[int, int, str]] = []
     for k in range(start_idx, len(lines)):
         line = lines[k]
         ls = line.lstrip()
@@ -189,6 +203,21 @@ def outline_markdown(lines: list[str]) -> list[dict]:
         raw_text = m.group(2) or ""
         heading = re.sub(r"(?:^|[ \t]+)#+$", "", raw_text).strip() or "(empty)"
         heading = clip(heading, 100)
+        headings.append((k + 1, md_level, heading))
+
+    if not headings:
+        return out
+
+    top_count = sum(1 for _, lvl, _ in headings if lvl == 1)
+    has_title_root = top_count == 1 and headings[0][1] == 1
+
+    stack: list[tuple[int, dict]] = []
+    for idx, (lineno, md_level, heading) in enumerate(headings):
+        if has_title_root and idx == 0:
+            entry = make_entry(lineno, 1, heading, heading, sort_level=md_level)
+            entry["_title_root"] = True
+            out.append(entry)
+            continue
 
         while stack and stack[-1][0] >= md_level:
             stack.pop()
@@ -200,7 +229,7 @@ def outline_markdown(lines: list[str]) -> list[dict]:
             depth = 1
             qpath = heading
 
-        entry = make_entry(k + 1, depth, heading, qpath, sort_level=md_level)
+        entry = make_entry(lineno, depth, heading, qpath, sort_level=md_level)
         out.append(entry)
         stack.append((md_level, entry))
     return out
@@ -390,18 +419,12 @@ def build_outline(kind: str, lines: list[str], text: str) -> tuple[str, list[dic
     return kind, finalize(out, len(lines)), False
 
 
-def match_section(entries: list[dict], query: str) -> tuple[str, dict | list[dict]]:
-    """Match a section query against selectable entries.
-
-    Returns ("ok", entry), ("ambiguous", [entries]), or ("not_found", [candidates]).
-    """
-    selectable = [e for e in entries if e.get("_selectable", True)]
-    q = query.strip().casefold()
-    if not q or not selectable:
-        return "not_found", selectable[:10]
-
-    # (1) Exact match on whole qualified path
-    m1 = [e for e in selectable if e["path"].casefold() == q]
+def _match_section_once(selectable: list[dict], q: str) -> tuple[str, dict | list[dict]]:
+    # (1) Exact match on whole qualified path (or base path before ~k)
+    m1 = [
+        e for e in selectable
+        if e["path"].casefold() == q or e.get("_base_path", "").casefold() == q
+    ]
     if len(m1) == 1:
         return "ok", m1[0]
     if len(m1) > 1:
@@ -410,7 +433,9 @@ def match_section(entries: list[dict], query: str) -> tuple[str, dict | list[dic
     # (2) Exact match on entry leaf name or display name
     m2 = [
         e for e in selectable
-        if e["path"].rsplit("/", 1)[-1].casefold() == q or e["name"].casefold() == q
+        if e["path"].rsplit("/", 1)[-1].casefold() == q
+        or e.get("_base_path", "").rsplit("/", 1)[-1].casefold() == q
+        or e["name"].casefold() == q
     ]
     if len(m2) == 1:
         return "ok", m2[0]
@@ -442,6 +467,24 @@ def match_section(entries: list[dict], query: str) -> tuple[str, dict | list[dic
             candidates.append(e)
             seen.add(id(e))
     return "not_found", candidates[:10]
+
+
+def match_section(entries: list[dict], query: str) -> tuple[str, dict | list[dict]]:
+    """Match a section query against selectable entries.
+
+    Returns ("ok", entry), ("ambiguous", [entries]), or ("not_found", [candidates]).
+    """
+    selectable = [e for e in entries if e.get("_selectable", True)]
+    q = query.strip().casefold()
+    if not q or not selectable:
+        return "not_found", selectable[:10]
+
+    status, res = _match_section_once(selectable, q)
+    if status == "not_found" and "." in q:
+        status2, res2 = _match_section_once(selectable, q.replace(".", "/"))
+        if status2 != "not_found":
+            return status2, res2
+    return status, res
 
 
 def format_match_error(status: str, query: str, candidates: list[dict]) -> str:

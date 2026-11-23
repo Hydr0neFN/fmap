@@ -38,26 +38,26 @@ python3 fmap.py README.md
 ```
 
 ```text
-README.md | 180 lines | 5420 chars | markdown | hash 8f1a2c3d4e5f
-L1-180 (180L)  fmap
-L7-22 (16L)    Install
-L24-135 (112L)    Quick Reference & Examples
-L32-44 (13L)      Outline (default)
+README.md | 233 lines | 9309 chars | markdown | hash 8f1a2c3d4e5f
+L1-233 (233L)  fmap
+L7-23 (17L)  Install
+L24-193 (170L)  Quick Reference & Examples
+L32-47 (16L)    Outline (default)
 ```
 
 ### Limit depth (`--depth N`)
 
-Show entries up to depth `N` (`1` = top level). Parents with hidden descendants show `[+k]`.
+Show entries up to depth `N` (`1` = top level). Parents with hidden descendants show `[+k]`. For Markdown files with a single `# Title` spanning the document, the title is excluded from qualified paths and depth counting so `--depth 1` shows the `##` sections directly.
 
 ```bash
-python3 fmap.py README.md --depth 2
+python3 fmap.py README.md --depth 1
 ```
 
 ```text
-README.md | 180 lines | 5420 chars | markdown | hash 8f1a2c3d4e5f
-L1-180 (180L)  fmap
-L7-22 (16L)    Install
-L24-135 (112L)    Quick Reference & Examples [+10]
+README.md | 233 lines | 9309 chars | markdown | hash 8f1a2c3d4e5f
+L1-233 (233L)  fmap
+L7-23 (17L)  Install
+L24-193 (170L)  Quick Reference & Examples [+11]
 ```
 
 ### JSON outline (`--json`)
@@ -135,7 +135,7 @@ Read offset=15 limit=7
 
 ### Search (`--grep REGEX [--max N]`)
 
-Case-insensitive regex search over the whole file, or scoped to one or more `--section` entries. Each match shows its innermost enclosing outline path. Default `--max 50`.
+Case-insensitive regex search over the whole file, or scoped to one or more `--section` entries. Each match shows its innermost enclosing outline path. Default `--max 20`.
 
 ```bash
 python3 fmap.py app.py --grep "def " --section Server
@@ -149,7 +149,7 @@ app.py | 64 lines | 1820 chars | python | hash 4c9e12ab34cd
 
 ### Diff since a prior hash (`--since HASH`)
 
-Every normal run stores a lightweight section-hash snapshot under `FMAP_CACHE_DIR` (default `~/.cache/fmap/`). Pass an earlier header hash to see only what changed (`--no-snapshot` disables writing).
+Every normal run stores a lightweight section-hash snapshot under `FMAP_CACHE_DIR` (default `~/.cache/fmap/`). Pass an earlier header hash to see only what changed (`--no-snapshot` / `--no-cache` disables writing).
 
 ```bash
 python3 fmap.py app.py --since 4c9e12ab34cd
@@ -165,12 +165,13 @@ Read offset=12 limit=15
         ...
 ```
 
-### Cross-file symbol lookup (`--find NAME DIR`)
+### Cross-file symbol lookup (`--find NAME [DIR]`)
 
-Replaces `<path>`. Walks `DIR` (skipping `.git`, `node_modules`, `venv`, `.venv`, `__pycache__`, `dist`, `build`, etc.) across outline-capable source and doc files. Exact matches sort first. Does not write snapshots.
+Replaces `<path>`. Walks `DIR` (default `.`; skipping `.git`, `node_modules`, `venv`, `.venv`, `__pycache__`, `dist`, `build`, etc.) across outline-capable source and doc files. Exact matches sort first. Does not write snapshots.
 
 ```bash
 python3 fmap.py --find start src/
+python3 fmap.py --find start
 ```
 
 ```text
@@ -178,28 +179,32 @@ app.py:L12-22 Server/start
 cli.py:L40-52 start_worker
 ```
 
-### Output budget (`--max-chars N`) and `--no-snapshot`
+### Output budget (`--max-chars N`) and `--no-snapshot` (alias: `--no-cache`)
 
 ```bash
-python3 fmap.py README.md --max-chars 1200 --no-snapshot
+python3 fmap.py README.md --max-chars 500 --no-snapshot
 ```
 
 When output exceeds `--max-chars` (default `8000`, header excluded), `fmap` exits `0` and appends one continuation line:
 
 ```text
-... omitted: 12 lines (L45-56); continue: fmap README.md --lines 45-56
+... omitted: 10 entries (L121-233); continue: fmap README.md --lines 121-233
 ```
 
-## Section-Matching Rules
+## Section Selectors & Matching Rules
+
+**Section selectors:** pass a short section name (`Install`, `start`), a slash-qualified path (`Install/Windows`, `Server/start`), a unique prefix (`Quick Ref`, `Server/st`), a `~k` duplicate index when multiple siblings share the same path (`Setup~1`, `Guide/Setup~2`), or Python dot notation (`Class.method`, which retries as `Class/method` when no literal dot match exists). Any ambiguous or missing selector exits `3` and lists candidate paths (including `~k` suffixes).
 
 `--section` and `--locate` match case-insensitively in strict priority order:
 
-1. Whole qualified path equals `NAME` (e.g. `Guide/Install`, `Server/start`).
-2. A single entry name equals `NAME` (e.g. `Install`, `start`).
+1. Whole qualified path equals `NAME` (e.g. `Install/Windows`, `Server/start`, `Setup~2`).
+2. A single entry name or leaf segment equals `NAME` (e.g. `Install`, `start`).
 3. A unique entry whose name or qualified path starts with `NAME`.
-4. Otherwise, `fmap` never guesses: it prints `ambiguous: <NAME>` or `not found: <NAME>` followed by up to 10 candidate qualified paths with `L` ranges on stdout and exits with code `3`.
+4. If no entry matches and `NAME` contains `.`, `fmap` retries once with `.` replaced by `/` (so `Class.method` selects `Class/method`).
+5. Otherwise, `fmap` never guesses: it prints `ambiguous: <NAME>` or `not found: <NAME>` followed by up to 10 candidate qualified paths with `L` ranges on stdout and exits with code `3`.
 
 For `<path>#<section>` shorthand, if the entire argument is an existing file (e.g. `c#notes.md`), it is opened as-is; otherwise `fmap` splits at the first `#` whose left side is an existing file.
+The Markdown heading rules mirror a document-store parser (fences skipped, `#`..`######`); keep them in step if you change one.
 
 ## Read-Tool Hint
 

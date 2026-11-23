@@ -51,7 +51,7 @@ SKIP_DIRS: set[str] = {
 }
 
 DEFAULT_MAX_CHARS = 8000
-DEFAULT_GREP_MAX = 50
+DEFAULT_GREP_MAX = 20
 DEFAULT_AROUND_CTX = 10
 
 SNAPSHOT_MAX_AGE_SECONDS = 7 * 24 * 3600
@@ -310,7 +310,7 @@ def build_parser() -> argparse.ArgumentParser:
             "A token-cheap outline and partial-read tool for large text files, "
             "built for coding agents and humans.\n"
             "Default mode prints the structural outline (never the whole file). "
-            "Use --find NAME DIR instead of <path> for cross-file lookup."
+            "Use --find NAME [DIR] instead of <path> for cross-file lookup."
         ),
         epilog=HELP_EPILOG,
     )
@@ -327,13 +327,15 @@ def build_parser() -> argparse.ArgumentParser:
                     help="context lines for --around (default: 10)")
     ap.add_argument("--grep", metavar="REGEX", help="case-insensitive regex search (whole file or --section scope)")
     ap.add_argument("--max", type=int, default=DEFAULT_GREP_MAX, metavar="N",
-                    help="max matches for --grep (default: 50)")
+                    help="max matches for --grep (default: 20)")
     ap.add_argument("--since", metavar="HASH", help="show sections changed since a prior 12-hex header hash")
-    ap.add_argument("--find", nargs=2, metavar=("NAME", "DIR"),
-                    help="cross-file symbol lookup (replaces <path>)")
+    ap.add_argument("--find", nargs="+", metavar=("NAME", "DIR"),
+                    help="cross-file symbol lookup under DIR (default: .; replaces <path>)")
     ap.add_argument("--max-chars", type=int, default=DEFAULT_MAX_CHARS, metavar="N",
                     help="output budget in chars, header excluded (default: 8000)")
-    ap.add_argument("--no-snapshot", action="store_true", help="do not write a snapshot to the cache")
+    ap.add_argument("--no-snapshot", dest="no_snapshot", action="store_true",
+                    help="do not write snapshot cache (alias: --no-cache)")
+    ap.add_argument("--no-cache", dest="no_snapshot", action="store_true", help=argparse.SUPPRESS)
     return ap
 
 
@@ -370,11 +372,15 @@ def main(argv: list[str] | None = None) -> int:
         if args.path is not None:
             print("fmap: --find replaces <path>; do not pass both", file=sys.stderr)
             return 2
+        if len(args.find) > 2:
+            print("fmap: --find takes NAME [DIR] (at most 2 arguments)", file=sys.stderr)
+            return 2
         if any([args.json, args.section, args.locate, args.lines, args.around is not None,
                 args.grep is not None, args.since is not None, args.depth is not None]):
             print("fmap: --find cannot be combined with single-file options", file=sys.stderr)
             return 2
-        rc, out, err = run_find(args.find[0], args.find[1], args.max_chars)
+        find_dir = args.find[1] if len(args.find) == 2 else "."
+        rc, out, err = run_find(args.find[0], find_dir, args.max_chars)
         if err:
             print(err, file=sys.stderr)
         if out:
@@ -383,7 +389,7 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.path is None:
         ap.print_usage(sys.stderr)
-        print("fmap: error: <path> is required (or use --find NAME DIR)", file=sys.stderr)
+        print("fmap: error: <path> is required (or use --find NAME [DIR])", file=sys.stderr)
         return 2
 
     raw_path, hash_section = split_path_section(args.path)

@@ -48,14 +48,14 @@ class TestNestedMarkdownPath(FmapTestBase):
         text = "# Guide\nintro\n## Install\nsteps\n### Windows\nwin steps\n## Usage\nrun\n"
         p = self.write("doc.md", text)
 
-        rc, out, err = self.call(p, "--section", "Guide/Install/Windows", "--no-snapshot")
+        rc, out, err = self.call(p, "--section", "Install/Windows", "--no-snapshot")
         self.assertEqual(rc, 0, err)
         lines = out.splitlines()
         self.assertEqual(lines[1], "Read offset=5 limit=2")
         self.assertEqual(lines[2:], ["### Windows", "win steps"])
 
         # Parent section includes its child sections
-        rc, out_p, err = self.call(p, "--section", "Guide/Install", "--no-snapshot")
+        rc, out_p, err = self.call(p, "--section", "Install", "--no-snapshot")
         self.assertEqual(rc, 0, err)
         plines = out_p.splitlines()
         self.assertEqual(plines[1], "Read offset=3 limit=4")
@@ -558,7 +558,7 @@ class TestPathHelpers(FmapTestBase):
     def test_display_path_windows_macos_and_tilde(self):
         # Pure string inputs: Windows-style and macOS-style
         win_raw = "C:\\Users\\x\\a.md"
-        self.assertEqual(fmap.display_path(win_raw), "C:\\Users\\x/a.md")
+        self.assertEqual(fmap.display_path(win_raw), "C:/Users/x/a.md")
         self.assertEqual(fmap.display_path(r"C:\projects\x\a.md"), "C:/projects/x/a.md")
 
         mac_raw = "/Users/x/a.md"
@@ -605,6 +605,190 @@ class TestPathHelpers(FmapTestBase):
         self.assertEqual(fmap.split_path_section(f"{mac_file}#Intro", fake_is_file), (mac_file, "Intro"))
         self.assertEqual(fmap.split_path_section(mac_hash_file, fake_is_file), (mac_hash_file, None))
         self.assertEqual(fmap.split_path_section(f"{mac_hash_file}#Tips", fake_is_file), (mac_hash_file, "Tips"))
+
+
+class TestV1Fixes(FmapTestBase):
+    def test_duplicate_qualified_paths_suffixes_and_selection(self):
+        # Multiple level-0 headings so # T does not trigger single-title-root
+        text = (
+            "# T\n"
+            "## A\n"
+            "first a\n"
+            "## A\n"
+            "second a\n"
+            "## B\n"
+            "only b\n"
+            "# U\n"
+            "tail\n"
+        )
+        p = self.write("dups.md", text)
+
+        # Outline --json path field
+        rc, out_json, err = self.call(p, "--json", "--no-snapshot")
+        self.assertEqual(rc, 0, err)
+        entries = json.loads(out_json)["entries"]
+        self.assertEqual([e["path"] for e in entries], ["T", "T/A~1", "T/A~2", "T/B", "U"])
+
+        # Plain A or T/A is ambiguous (exit 3) with ~1, ~2 shown in candidate list
+        for sel in ("A", "T/A"):
+            rc_amb, out_amb, _ = self.call(p, "--section", sel, "--no-snapshot")
+            self.assertEqual(rc_amb, 3)
+            self.assertIn(f"ambiguous: {sel}", out_amb)
+            self.assertIn("T/A~1", out_amb)
+            self.assertIn("T/A~2", out_amb)
+
+        # Selecting by ~k (short name or qualified path)
+        rc_s1, out_s1, _ = self.call(p, "--section", "A~1", "--no-snapshot")
+        self.assertEqual(rc_s1, 0)
+        self.assertIn("first a", out_s1)
+        self.assertNotIn("second a", out_s1)
+
+        rc_s2, out_s2, _ = self.call(p, "--section", "T/A~2", "--no-snapshot")
+        self.assertEqual(rc_s2, 0)
+        self.assertIn("second a", out_s2)
+        self.assertNotIn("first a", out_s2)
+
+        # --locate output uses ~k
+        rc_loc, out_loc, _ = self.call(p, "--locate", "A~2", "--no-snapshot")
+        self.assertEqual(rc_loc, 0)
+        self.assertIn(" T/A~2 Read offset=4 limit=2", out_loc)
+
+        # --grep enclosing path uses ~k
+        rc_g, out_g, _ = self.call(p, "--grep", "(first|second) a", "--no-snapshot")
+        self.assertEqual(rc_g, 0)
+        glines = out_g.splitlines()[1:]
+        self.assertEqual(glines, [
+            "3: first a   [T/A~1]",
+            "5: second a   [T/A~2]",
+        ])
+
+        # --find shows ~k
+        rc_f, out_f, _ = self.call("--find", "A", self.dir)
+        self.assertEqual(rc_f, 0)
+        self.assertIn("dups.md:L2-3 T/A~1", out_f)
+        self.assertIn("dups.md:L4-5 T/A~2", out_f)
+
+        # --since section names use ~k
+        rc_init, out_init, _ = self.call(p)
+        self.assertEqual(rc_init, 0)
+        h1 = out_init.splitlines()[0].rsplit("hash ", 1)[1]
+        self.write("dups.md", text.replace("second a", "second a edited"))
+        rc_since, out_since, _ = self.call(p, "--since", h1)
+        self.assertEqual(rc_since, 0)
+        self.assertIn("changed  T/A~2  Read offset=4 limit=2", out_since)
+        self.assertIn("=== T/A~2 ===", out_since)
+
+    def test_title_root_markdown_outline_paths_and_depth(self):
+        text = (
+            "---\n"
+            "author: test\n"
+            "---\n"
+            "# DocTitle\n"
+            "intro\n"
+            "## Install\n"
+            "steps\n"
+            "### Windows\n"
+            "win\n"
+            "## Usage\n"
+            "run\n"
+        )
+        p = self.write("title.md", text)
+
+        # JSON paths and depths exclude DocTitle from children
+        rc_j, out_j, err_j = self.call(p, "--json", "--no-snapshot")
+        self.assertEqual(rc_j, 0, err_j)
+        entries = json.loads(out_j)["entries"]
+        self.assertEqual(
+            [(e["start"], e["end"], e["depth"], e["name"], e["path"]) for e in entries],
+            [
+                (1, 3, 1, "front matter", "front matter"),
+                (4, 11, 1, "DocTitle", "DocTitle"),
+                (6, 9, 1, "Install", "Install"),
+                (8, 9, 2, "Windows", "Install/Windows"),
+                (10, 11, 1, "Usage", "Usage"),
+            ],
+        )
+
+        # --depth 1 shows front matter, DocTitle (no [+k]), Install ([+1]), Usage
+        rc_d1, out_d1, _ = self.call(p, "--depth", "1", "--no-snapshot")
+        self.assertEqual(rc_d1, 0)
+        self.assertEqual(out_d1.splitlines()[1:], [
+            "L1-3 (3L)  front matter",
+            "L4-11 (8L)  DocTitle",
+            "L6-9 (4L)  Install [+1]",
+            "L10-11 (2L)  Usage",
+        ])
+
+        # Title still selectable by its own name
+        rc_t, out_t, _ = self.call(p, "--locate", "DocTitle", "--no-snapshot")
+        self.assertEqual(rc_t, 0)
+        self.assertIn(" DocTitle Read offset=4 limit=8", out_t)
+
+        # Multiple level-0 headings: nothing changes
+        p_multi = self.write("multi_h1.md", "# First\n## Sub\n# Second\n")
+        entries_m = json.loads(self.call(p_multi, "--json", "--no-snapshot")[1])["entries"]
+        self.assertEqual(
+            [(e["depth"], e["path"]) for e in entries_m],
+            [(1, "First"), (2, "First/Sub"), (1, "Second")],
+        )
+
+    def test_no_cache_alias_and_help(self):
+        p = self.write("nc.md", "# Hello\nworld\n")
+        rc, _, err = self.call(p, "--no-cache")
+        self.assertEqual(rc, 0, err)
+        self.assertFalse(os.path.exists(self.cache))
+
+        rc_h, out_h, _ = self.call("--help")
+        self.assertEqual(rc_h, 0)
+        self.assertIn("(alias: --no-cache)", out_h)
+
+    def test_grep_default_max_20(self):
+        text = "# List\n" + "".join(f"match line {i}\n" for i in range(1, 26))
+        p = self.write("g25.md", text)
+        rc, out, err = self.call(p, "--grep", "match line", "--no-snapshot")
+        self.assertEqual(rc, 0, err)
+        body = out.splitlines()[1:]
+        self.assertEqual(len(body), 21)  # 20 matches + "... 5 more"
+        self.assertEqual(body[-1], "... 5 more")
+
+        rc_h, out_h, _ = self.call("--help")
+        self.assertEqual(rc_h, 0)
+        self.assertIn("(default: 20)", out_h)
+
+    def test_find_optional_dir_and_too_many_args(self):
+        self.write("sub/mod.py", "def unique_sym():\n    return 42\n")
+        orig_cwd = os.getcwd()
+        try:
+            os.chdir(self.dir)
+            rc, out, err = self.call("--find", "unique_sym")
+            self.assertEqual(rc, 0, err)
+            self.assertEqual(out.splitlines(), ["sub/mod.py:L1-2 unique_sym"])
+        finally:
+            os.chdir(orig_cwd)
+
+        # More than 2 values -> exit 2
+        rc_many, _, err_many = self.call("--find", "a", "b", "c")
+        self.assertEqual(rc_many, 2)
+        self.assertTrue(err_many)
+
+    def test_python_dot_selector_fallback(self):
+        text = (
+            "class Client:\n"
+            "    def send(self):\n"
+            "        return True\n\n"
+            "    class Nested:\n"
+            "        def run(self):\n"
+            "            return False\n"
+        )
+        p = self.write("client.py", text)
+        rc, out, err = self.call(p, "--section", "Client.send", "--no-snapshot")
+        self.assertEqual(rc, 0, err)
+        self.assertIn("Read offset=2 limit=2", out)
+        self.assertIn("def send(self):", out)
+
+        rc2, out2, err2 = self.call(p, "--locate", "Client.Nested.run", "--no-snapshot")
+        self.assertEqual(rc2, 0, err2)
+        self.assertIn(" Client/Nested/run Read offset=6 limit=2", out2)
 
 
 if __name__ == "__main__":

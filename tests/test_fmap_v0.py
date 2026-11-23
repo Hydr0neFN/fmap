@@ -239,7 +239,7 @@ class TestSubprocessCli(FmapTestBase):
         self.assertIn("| 4 lines |", lines[0])
         self.assertIn("| markdown | hash ", lines[0])
         self.assertEqual(lines[1], "L1-4 (4L)  Title")
-        self.assertEqual(lines[2], "L3-4 (2L)    Sub")
+        self.assertEqual(lines[2], "L3-4 (2L)  Sub")
 
         r_tilde = subprocess.run(
             [sys.executable, FMAP_SCRIPT, "~/demo.md", "--json", "--no-snapshot"],
