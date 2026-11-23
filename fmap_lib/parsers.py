@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import ast
+import bisect
+import heapq
 import json
 import re
 
@@ -130,14 +132,17 @@ def public_entry(e: dict) -> dict:
 
 def finalize(entries: list[dict], total_lines: int) -> list[dict]:
     entries = sorted(entries, key=lambda e: (e["start"], e["depth"]))
-    for i, e in enumerate(entries):
+    open_stack: list[dict] = []
+    for e in entries:
+        while open_stack and e["_level"] <= open_stack[-1]["_level"]:
+            prev = open_stack.pop()
+            prev["end"] = max(e["start"] - 1, prev["start"])
         if e["end"] is None:
-            e["end"] = total_lines
-            for o in entries[i + 1:]:
-                if o["_level"] <= e["_level"]:
-                    e["end"] = o["start"] - 1
-                    break
-        e["end"] = max(e["end"], e["start"])
+            open_stack.append(e)
+        else:
+            e["end"] = max(e["end"], e["start"])
+    for prev in open_stack:
+        prev["end"] = max(total_lines, prev["start"])
 
     # Disambiguate duplicate qualified paths with ~1, ~2, ... in file order
     counts: dict[str, int] = {}
@@ -193,7 +198,7 @@ def outline_markdown(lines: list[str]) -> list[dict]:
             elif in_fence == "~~~":
                 in_fence = None
             continue
-        if in_fence is not None:
+        if in_fence is not None or not ls.startswith("#"):
             continue
 
         m = re.match(r" {0,3}(#{1,6})(?:[ \t]+(.*?))?[ \t]*$", line)
@@ -506,3 +511,110 @@ def enclosing_entry(entries: list[dict], lineno: int) -> dict | None:
             elif e["depth"] == best["depth"] and (e["end"] - e["start"]) < (best["end"] - best["start"]):
                 best = e
     return best
+
+
+class EnclosingIndex:
+    """Precomputed O(log n) lookup for the deepest enclosing entry of a line."""
+
+    def __init__(self, entries: list[dict]) -> None:
+        self._starts: list[int] = []
+        self._entries: list[dict | None] = []
+        if not entries:
+            return
+
+        events: list[tuple[int, int]] = []
+        for idx, e in enumerate(entries):
+            events.append((e["start"], idx))
+            events.append((e["end"] + 1, -1))
+        events.sort(key=lambda item: item[0])
+
+        # Min-heap items: (-depth, span, idx, end, entry)
+        heap: list[tuple[int, int, int, int, dict]] = []
+        i = 0
+        n = len(events)
+        while i < n:
+            pos = events[i][0]
+            while i < n and events[i][0] == pos:
+                idx = events[i][1]
+                if idx >= 0:
+                    e = entries[idx]
+                    heapq.heappush(heap, (-e["depth"], e["end"] - e["start"], idx, e["end"], e))
+                i += 1
+            while heap and heap[0][3] < pos:
+                heapq.heappop(heap)
+            winner = heap[0][4] if heap else None
+            if not self._entries or self._entries[-1] is not winner:
+                self._starts.append(pos)
+                self._entries.append(winner)
+
+    def find(self, lineno: int) -> dict | None:
+        idx = bisect.bisect_right(self._starts, lineno) - 1
+        if idx < 0:
+            return None
+        return self._entries[idx]
+
+
+def compute_own_ranges(entries: list[dict]) -> list[list[tuple[int, int]]]:
+    """Return own (non-child) inclusive 1-based line ranges aligned 1-to-1 with entries."""
+    n = len(entries)
+    if n == 0:
+        return []
+
+    order = sorted(
+        range(n),
+        key=lambda i: (entries[i]["start"], -entries[i]["end"], entries[i]["depth"], i),
+    )
+
+    child_spans: list[list[tuple[int, int]]] = [[] for _ in range(n)]
+    stack: list[int] = []
+
+    for idx in order:
+        e = entries[idx]
+        s, end = e["start"], e["end"]
+        while stack and (
+            entries[stack[-1]]["end"] < s
+            or (
+                entries[stack[-1]]["start"] == s
+                and entries[stack[-1]]["end"] == end
+                and entries[stack[-1]]["depth"] == e["depth"]
+            )
+        ):
+            stack.pop()
+
+        parent_idx: int | None = None
+        for anc_idx in reversed(stack):
+            anc = entries[anc_idx]
+            if anc["end"] >= end:
+                same_span = anc["start"] == s and anc["end"] == end
+                if not same_span or anc["depth"] < e["depth"]:
+                    parent_idx = anc_idx
+                    break
+        if parent_idx is not None:
+            child_spans[parent_idx].append((s, end))
+        stack.append(idx)
+
+    own_ranges: list[list[tuple[int, int]]] = []
+    for idx, e in enumerate(entries):
+        s, end = e["start"], e["end"]
+        spans = child_spans[idx]
+        if not spans:
+            own_ranges.append([(s, end)])
+            continue
+        merged: list[tuple[int, int]] = []
+        for cs, ce in spans:
+            if merged and cs <= merged[-1][1] + 1:
+                if ce > merged[-1][1]:
+                    merged[-1] = (merged[-1][0], ce)
+            else:
+                merged.append((cs, ce))
+        cur = s
+        parts: list[tuple[int, int]] = []
+        for cs, ce in merged:
+            if cur < cs:
+                parts.append((cur, cs - 1))
+            if ce + 1 > cur:
+                cur = ce + 1
+        if cur <= end:
+            parts.append((cur, end))
+        own_ranges.append(parts)
+    return own_ranges

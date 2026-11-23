@@ -7,6 +7,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import subprocess
 import sys
 import time
 import unittest
@@ -16,7 +17,8 @@ if REPO_ROOT not in sys.path:
     sys.path.insert(0, REPO_ROOT)
 
 import fmap
-from tests.test_fmap_v0 import FmapTestBase
+from fmap_lib.parsers import EnclosingIndex, build_outline, enclosing_entry, split_lines
+from tests.test_fmap_v0 import FMAP_SCRIPT, NOFLAGS, FmapTestBase
 
 
 class TestDepth(FmapTestBase):
@@ -278,10 +280,10 @@ class TestSinceAndSnapshot(FmapTestBase):
         self.write("s.md", "# Keep\nsame\n# Edit\nv2\n# Added\nfresh\n")
         rc_diff, out_diff, err_diff = self.call(p, "--since", h1)
         self.assertEqual(rc_diff, 0, err_diff)
-        self.assertIn("changed: 3 sections", out_diff)
+        self.assertIn("1 changed, 1 new, 1 removed", out_diff)
         self.assertIn("changed  Edit  Read offset=3 limit=2", out_diff)
         self.assertIn("new  Added  Read offset=5 limit=2", out_diff)
-        self.assertIn("removed  Drop", out_diff)
+        self.assertIn("removed: Drop", out_diff)
         self.assertIn("v2", out_diff)
         self.assertIn("fresh", out_diff)
 
@@ -789,6 +791,236 @@ class TestV1Fixes(FmapTestBase):
         rc2, out2, err2 = self.call(p, "--locate", "Client.Nested.run", "--no-snapshot")
         self.assertEqual(rc2, 0, err2)
         self.assertIn(" Client/Nested/run Read offset=6 limit=2", out2)
+
+
+class TestFix2GrepPerfAndOwnSince(FmapTestBase):
+    def test_grep_200k_lines_20k_headings_under_10s(self):
+        chunks = ["# BigDoc\n" + "".join(f"intro line {j}\n" for j in range(9))]
+        for i in range(1, 20000):
+            if i % 10 == 1:
+                chunks.append(f"## Group {i}\n")
+            else:
+                chunks.append(f"### Section {i}\n")
+            chunks.append(f"hit x in sec {i}\n")
+            for j in range(8):
+                chunks.append(f"filler line {j} of section {i}\n")
+        text = "".join(chunks)
+        self.assertEqual(text.count("\n"), 200000)
+        p = self.write("huge.md", text)
+
+        env = dict(os.environ, FMAP_CACHE_DIR=self.cache)
+        t0 = time.monotonic()
+        r = subprocess.run(
+            [sys.executable, FMAP_SCRIPT, p, "--grep", "x", "--max", "3"],
+            capture_output=True, text=True, encoding="utf-8",
+            env=env, timeout=10, creationflags=NOFLAGS,
+        )
+        elapsed = time.monotonic() - t0
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertLess(elapsed, 10.0)
+
+        body = r.stdout.splitlines()[1:]
+        self.assertEqual(len(body), 4)  # 3 hits + "... K more"
+        self.assertIn("   [Group 1]", body[0])
+        self.assertIn("   [Group 1/Section 2]", body[1])
+        self.assertIn("   [Group 1/Section 3]", body[2])
+        self.assertEqual(body[3], "... 19996 more")
+
+    def test_enclosing_index_matches_linear_scan(self):
+        md = (
+            "---\n"
+            "k: v\n"
+            "---\n"
+            "# Title\n"
+            "lead\n"
+            "## Install\n"
+            "steps\n"
+            "### Windows\n"
+            "win\n"
+            "## Usage\n"
+            "run\n"
+        )
+        lines = split_lines(md)
+        _, entries, _ = build_outline("markdown", lines, md)
+        idx = EnclosingIndex(entries)
+        for ln in range(0, len(lines) + 3):
+            self.assertIs(idx.find(ln), enclosing_entry(entries, ln))
+
+        py = (
+            "class A:\n"
+            "    x = 1\n"
+            "    def m(self):\n"
+            "        return 1\n"
+            "    y = 2\n"
+            "    def n(self):\n"
+            "        return 2\n"
+        )
+        py_lines = split_lines(py)
+        _, py_entries, _ = build_outline("python", py_lines, py)
+        py_idx = EnclosingIndex(py_entries)
+        for ln in range(0, len(py_lines) + 3):
+            self.assertIs(py_idx.find(ln), enclosing_entry(py_entries, ln))
+
+        self.assertIsNone(EnclosingIndex([]).find(1))
+
+    def test_since_markdown_nested_leaf_edit_only_prints_leaf(self):
+        base = (
+            "# DocTitle\n"
+            "doc intro\n"
+            "## Install\n"
+            "install overview\n"
+            "### Windows\n"
+            "win v1\n"
+            "### macOS\n"
+            "mac v1\n"
+            "## Usage\n"
+            "usage v1\n"
+        )
+        p = self.write("guide.md", base)
+        rc1, out1, err1 = self.call(p)
+        self.assertEqual(rc1, 0, err1)
+        h1 = out1.splitlines()[0].rsplit("hash ", 1)[1]
+
+        # Snapshot format stores v=2 and 8-hex sha1 'own' per section
+        snap_path = fmap.snapshot_file_path(p, h1)
+        with open(snap_path, encoding="utf-8") as f:
+            snap_data = json.load(f)
+        self.assertEqual(snap_data["v"], fmap.SNAPSHOT_VERSION)
+        for sec in snap_data["sections"].values():
+            self.assertRegex(sec["own"], r"^[0-9a-f]{8}$")
+
+        # Edit one line in nested ### Windows (and add a line to shift downstream line numbers)
+        edited = base.replace("win v1\n", "win v2\nextra win line\n")
+        self.write("guide.md", edited)
+        rc2, out2, err2 = self.call(p, "--since", h1)
+        self.assertEqual(rc2, 0, err2)
+        body = out2.splitlines()[1:]
+        self.assertEqual(body[0], "1 changed, 0 new, 0 removed")
+        self.assertEqual(body[1], "changed  Install/Windows  Read offset=5 limit=3")
+        self.assertEqual(body[2:], [
+            "=== Install/Windows ===",
+            "Read offset=5 limit=3",
+            "### Windows",
+            "win v2",
+            "extra win line",
+        ])
+        self.assertNotIn("DocTitle", out2)
+        self.assertNotIn("=== Install ===", out2)
+        self.assertNotIn("macOS", out2)
+        self.assertNotIn("Usage", out2)
+
+        # Also verify multi-# markdown (without single title root)
+        multi = "# Part1\np1\n## Sec\nsec intro\n### Leaf\nleaf v1\n# Part2\np2\n"
+        pm = self.write("multi_h1.md", multi)
+        h_m1 = self.call(pm)[1].splitlines()[0].rsplit("hash ", 1)[1]
+        self.write("multi_h1.md", multi.replace("leaf v1", "leaf v2"))
+        rc_m, out_m, err_m = self.call(pm, "--since", h_m1)
+        self.assertEqual(rc_m, 0, err_m)
+        mbody = out_m.splitlines()[1:]
+        self.assertEqual(mbody[0], "1 changed, 0 new, 0 removed")
+        self.assertEqual(mbody[1], "changed  Part1/Sec/Leaf  Read offset=5 limit=2")
+        self.assertNotIn("=== Part1 ===", out_m)
+        self.assertNotIn("=== Part1/Sec ===", out_m)
+
+    def test_since_markdown_parent_own_text_edit_excludes_children(self):
+        base = (
+            "# DocTitle\n"
+            "doc intro\n"
+            "## Install\n"
+            "install overview v1\n"
+            "### Windows\n"
+            "win steps\n"
+            "### macOS\n"
+            "mac steps\n"
+        )
+        p = self.write("parent.md", base)
+        h1 = self.call(p)[1].splitlines()[0].rsplit("hash ", 1)[1]
+
+        self.write("parent.md", base.replace("install overview v1", "install overview v2"))
+        rc, out, err = self.call(p, "--since", h1)
+        self.assertEqual(rc, 0, err)
+        body = out.splitlines()[1:]
+        self.assertEqual(body, [
+            "1 changed, 0 new, 0 removed",
+            "changed  Install  Read offset=3 limit=2",
+            "=== Install ===",
+            "Read offset=3 limit=2",
+            "## Install",
+            "install overview v2",
+        ])
+        self.assertNotIn("Windows", out)
+        self.assertNotIn("win steps", out)
+        self.assertNotIn("macOS", out)
+        self.assertNotIn("DocTitle", out)
+
+    def test_since_python_method_edit_and_class_own_edit(self):
+        base = (
+            '"""mod doc"""\n\n'
+            "class Service:\n"
+            "    rate = 1\n\n"
+            "    def start(self):\n"
+            "        return 'v1'\n\n"
+            "    def stop(self):\n"
+            "        return 'stopped'\n"
+        )
+        p = self.write("svc.py", base)
+        h1 = self.call(p)[1].splitlines()[0].rsplit("hash ", 1)[1]
+
+        # Edit method -> only the method reported
+        self.write("svc.py", base.replace("return 'v1'", "return 'v2'"))
+        rc, out, err = self.call(p, "--since", h1)
+        self.assertEqual(rc, 0, err)
+        body = out.splitlines()[1:]
+        self.assertEqual(body, [
+            "1 changed, 0 new, 0 removed",
+            "changed  Service/start  Read offset=6 limit=2",
+            "=== Service/start ===",
+            "Read offset=6 limit=2",
+            "    def start(self):",
+            "        return 'v2'",
+        ])
+        self.assertNotIn("=== Service ===", out)
+        self.assertNotIn("def stop", out)
+
+        # Edit class attribute directly under class -> only class own lines reported
+        h2 = out.splitlines()[0].rsplit("hash ", 1)[1]
+        self.write("svc.py", base.replace("return 'v1'", "return 'v2'").replace("rate = 1", "rate = 2"))
+        rc2, out2, err2 = self.call(p, "--since", h2)
+        self.assertEqual(rc2, 0, err2)
+        self.assertIn("1 changed, 0 new, 0 removed", out2)
+        self.assertIn("=== Service ===", out2)
+        self.assertIn("    rate = 2", out2)
+        self.assertNotIn("def start", out2)
+        self.assertNotIn("def stop", out2)
+
+    def test_since_unchanged_multiple_removed_and_legacy_snapshot_fallback(self):
+        base = "# Alpha\na1\n# Beta\nb1\n# Gamma\ng1\n"
+        p = self.write("rem.md", base)
+        h1 = self.call(p)[1].splitlines()[0].rsplit("hash ", 1)[1]
+
+        # Unchanged file
+        rc_u, out_u, err_u = self.call(p, "--since", h1)
+        self.assertEqual(rc_u, 0, err_u)
+        self.assertIn("unchanged", out_u)
+
+        # Remove two sections, edit one, add one
+        self.write("rem.md", "# Alpha\na2\n# Delta\nd1\n")
+        rc_r, out_r, err_r = self.call(p, "--since", h1)
+        self.assertEqual(rc_r, 0, err_r)
+        rbody = out_r.splitlines()[1:]
+        self.assertEqual(rbody[0], "1 changed, 1 new, 2 removed")
+        self.assertIn("removed: Beta, Gamma", rbody)
+
+        # Legacy snapshot without "v" / "own" falls back to outline
+        legacy_hash = "deadbeef1234"
+        legacy_path = fmap.snapshot_file_path(p, legacy_hash)
+        os.makedirs(os.path.dirname(legacy_path), exist_ok=True)
+        with open(legacy_path, "w", encoding="utf-8") as f:
+            json.dump({"path": fmap.display_path(p), "hash": legacy_hash, "sections": {"Alpha": "000011112222"}}, f)
+        rc_leg, out_leg, err_leg = self.call(p, "--since", legacy_hash)
+        self.assertEqual(rc_leg, 0, err_leg)
+        self.assertIn(f"no snapshot for {legacy_hash}; showing outline", out_leg)
+        self.assertIn("L1-2 (2L)  Alpha", out_leg)
 
 
 if __name__ == "__main__":

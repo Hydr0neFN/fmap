@@ -54,6 +54,7 @@ DEFAULT_MAX_CHARS = 8000
 DEFAULT_GREP_MAX = 20
 DEFAULT_AROUND_CTX = 10
 
+SNAPSHOT_VERSION = 2
 SNAPSHOT_MAX_AGE_SECONDS = 7 * 24 * 3600
 SNAPSHOT_MAX_BYTES = 50 * 1024 * 1024
 SNAPSHOT_FILE_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{12}\.json$")
@@ -151,6 +152,7 @@ def write_snapshot(expanded_path: str, disp: str, hash12: str, lines: list[str],
     cdir = cache_dir()
     target = snapshot_file_path(expanded_path, hash12)
     payload = {
+        "v": SNAPSHOT_VERSION,
         "path": disp,
         "hash": hash12,
         "sections": compute_section_hashes(lines, entries),
@@ -171,8 +173,14 @@ def load_snapshot(expanded_path: str, hash12: str) -> dict | None:
     try:
         with open(target, encoding="utf-8") as f:
             data = json.load(f)
-        if not isinstance(data, dict) or not isinstance(data.get("sections"), dict):
+        if not isinstance(data, dict) or data.get("v") != SNAPSHOT_VERSION:
             return None
+        sections = data.get("sections")
+        if not isinstance(sections, dict):
+            return None
+        for sec in sections.values():
+            if not isinstance(sec, dict) or not isinstance(sec.get("own"), str):
+                return None
         try:
             os.utime(target, None)
         except OSError:

@@ -157,7 +157,7 @@ python3 fmap.py app.py --since 4c9e12ab34cd
 
 ```text
 app.py | 68 lines | 1940 chars | python | hash 9b0e77ff1122
-changed: 1 sections
+1 changed, 0 new, 0 removed
 changed  Server/start  Read offset=12 limit=15
 === Server/start ===
 Read offset=12 limit=15
