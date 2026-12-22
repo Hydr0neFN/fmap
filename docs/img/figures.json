@@ -1,0 +1,23 @@
+{
+  "read_size": {
+    "source": "Measured 2026-12-22: fmap on fmap_lib/parsers.py of this repo (620 lines), output chars counted with wc -c.",
+    "rows": [
+      [
+        "Read the whole file",
+        20531
+      ],
+      [
+        "Outline, then --section match_section",
+        2783
+      ],
+      [
+        "Outline only",
+        2005
+      ],
+      [
+        "--section match_section, name already known",
+        778
+      ]
+    ]
+  }
+}
