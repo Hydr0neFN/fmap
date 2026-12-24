@@ -49,7 +49,7 @@ changed  cut_preview  Read offset=54 limit=4
 ## Install
 
 ```bash
-git clone <repo-url> fmap
+git clone https://github.com/Hydr0neFN/fmap.git
 cd fmap
 python3 fmap.py README.md      # run it from the clone
 pip install .                  # or install the fmap command
